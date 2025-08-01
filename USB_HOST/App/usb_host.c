@@ -121,16 +121,6 @@ void MX_USB_HOST_Process(void)
           default: enum_str = "UNKNOWN_ENUM"; break;
       }
 
-      char debug_msg[256];
-      sprintf(debug_msg,
-              "Debug: State=%d, RequestState=%d, EnumState=%d (%s), Timer=%lu\r\n",
-              hUsbHostFS.gState,
-              hUsbHostFS.RequestState,
-              hUsbHostFS.EnumState,
-              enum_str,
-              hUsbHostFS.Timer);
-//      HAL_UART_Transmit(&huart2, (uint8_t*)debug_msg, strlen(debug_msg), 100);
-
       last_state = hUsbHostFS.gState;
       last_debug = HAL_GetTick();
   }

@@ -134,37 +134,92 @@ void vApplicationGetTimerTaskMemory( StaticTask_t **ppxTimerTaskTCBBuffer,
   *pulTimerTaskStackSize = configTIMER_TASK_STACK_DEPTH;
 }
 
+void DumpHexUART(uint8_t *buf, uint16_t len)
+{
+    char str[80];
+    for (uint16_t i = 0; i < len; i += 16)
+    {
+        int chunk_len = (len - i > 16) ? 16 : (len - i);
+        int offset = sprintf(str, "%04X: ", i);
+        for (int j = 0; j < chunk_len; j++)
+        {
+            offset += sprintf(&str[offset], "%02X ", buf[i + j]);
+        }
+        sprintf(&str[offset], "\r\n");
+        HAL_UART_Transmit(&huart2, (uint8_t *)str, strlen(str), HAL_MAX_DELAY);
+    }
+}
+
 void vUSBReadTask(void *pvParameters)
 {
 
-	char msg[128];
-
-//    sprintf(msg, "gState: %d, is_connected: %d, ClassCode: %02X\r\n",
-//            hUsbHostFS.gState,
-//            hUsbHostFS.device.is_connected,
-//            hUsbHostFS.device.DevDesc.bDeviceClass);
-//    HAL_UART_Transmit(&huart2, (uint8_t*)msg, strlen(msg), HAL_MAX_DELAY);
     while (Appli_state != APPLICATION_READY)
     {
         vPrintString("Waiting for USB ready...\r\n");
         vTaskDelay(pdMS_TO_TICKS(500));
     }
 
-    for (;;)
-    {
-    	AUDIO_HandleTypeDef *audio_handle = (AUDIO_HandleTypeDef *) hUsbHostFS.pActiveClass->pData;
 
-    	if (audio_handle != NULL)
-    	{
-    	    if (audio_handle->microphone.supported)
-    	    {
-//    	        vPrintString("Microphone interface supported\r\n");
-    	    }
-    	    if (audio_handle->headphone.supported)
-    	    {
-//    	        vPrintString("Headphone interface supported\r\n");
-    	    }
-    	}
+    AUDIO_HandleTypeDef *audio_handle;
+    uint8_t *buf;
+    char msg[64];
+
+    for (;;) {
+        audio_handle = (AUDIO_HandleTypeDef *)hUsbHostFS.pActiveClass->pData;
+
+        if (audio_handle && audio_handle->microphone.supported) {
+            buf = audio_handle->microphone.buf;
+
+            if (buf) {
+            	sprintf(msg, "--- Audio Format Info ---\r\n");
+            	AUDIO_ASFormatTypeDescTypeDef *fmt = audio_handle->class_desc.as_desc[1].FormatTypeDesc;
+
+
+
+            	if (fmt != NULL) {
+            	    sprintf(msg, "Channels: %d\r\n", fmt->bNrChannels);
+            	    HAL_UART_Transmit(&huart2, (uint8_t *)msg, strlen(msg), HAL_MAX_DELAY);
+
+            	    sprintf(msg, "Bit resolution: %d\r\n", fmt->bBitResolution);
+            	    HAL_UART_Transmit(&huart2, (uint8_t *)msg, strlen(msg), HAL_MAX_DELAY);
+
+            	    snprintf(msg, sizeof(msg), "bFormatType:        0x%02X\r\n", fmt->bFormatType);
+            	    HAL_UART_Transmit(&huart2, (uint8_t *)msg, strlen(msg), HAL_MAX_DELAY);
+
+            	    snprintf(msg, sizeof(msg), "bSubFrameSize:      %d bytes (i.e., %d bits)\r\n", fmt->bSubframeSize, fmt->bSubframeSize * 8);
+            	    HAL_UART_Transmit(&huart2, (uint8_t *)msg, strlen(msg), HAL_MAX_DELAY);
+
+            	    snprintf(msg, sizeof(msg), "bSamFreqType:       %d\r\n", fmt->bSamFreqType);
+            	    HAL_UART_Transmit(&huart2, (uint8_t *)msg, strlen(msg), HAL_MAX_DELAY);
+            	}
+            	   for (uint8_t i = 0; i < fmt->bSamFreqType; i++) {
+            	        uint32_t freq = (fmt->tSamFreq[i][2] << 16) | (fmt->tSamFreq[i][1] << 8) | fmt->tSamFreq[i][0];
+            	        snprintf(msg, sizeof(msg), "  Supported Sampling Freq %d: %lu Hz\r\n", i + 1, freq);
+            	        HAL_UART_Transmit(&huart2, (uint8_t *)msg, strlen(msg), HAL_MAX_DELAY);
+            	    }
+
+				snprintf(msg, sizeof(msg), "bLength:            %d bytes\r\n", fmt->bLength);
+				HAL_UART_Transmit(&huart2, (uint8_t *)msg, strlen(msg), HAL_MAX_DELAY);
+
+                // 프레임 길이만큼 데이터 수신
+                USBH_StatusTypeDef status = USBH_IsocReceiveData(&hUsbHostFS,
+                                                                  buf,
+                                                                  audio_handle->microphone.frame_length,
+                                                                  audio_handle->microphone.Pipe);
+
+                if (status == USBH_OK) {
+                    // UART 출력 (16진수 덤프)
+//                    DumpHexUART(buf, audio_handle->microphone.frame_length);
+
+                    // 디버깅용 메시지 출력
+//                    sprintf(msg, "Received %d bytes\r\n", audio_handle->microphone.frame_length);
+//                    HAL_UART_Transmit(&huart2, (uint8_t *)msg, strlen(msg), HAL_MAX_DELAY);
+
+                }
+            }
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(10));  // USB Host는 SOF 간격으로 주기적 호출 필요
     }
 
 }
@@ -176,8 +231,6 @@ void USBHostMonitorTask(void *pvParameters)
 
     for (;;)
     {
-        USBH_Process(&hUsbHostFS);
-
         HOST_StateTypeDef current_state = hUsbHostFS.gState;
 
         if (current_state != prev_state)

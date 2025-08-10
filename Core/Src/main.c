@@ -15,67 +15,56 @@
   *
   ******************************************************************************
   */
-/* USER CODE END Header */
-/* Includes ------------------------------------------------------------------*/
-#include "main.h"
-#include "usb_host.h"
-#include "usbh_audio.h"  // Audio 클래스 헤더 추가
 
-/* Private includes ----------------------------------------------------------*/
-/* USER CODE BEGIN Includes */
+#include "main.h"
+
+#include "usb_host.h"
+#include "usbh_audio.h"
+
 #include "FreeRTOS.h"
 #include "task.h"
 #include "queue.h"
+#include "semphr.h"
 
+// 전역변수 정의
 extern ApplicationTypeDef Appli_state;
 extern char USBHPath[4];
-
-/* USER CODE END Includes */
-
-/* Private typedef -----------------------------------------------------------*/
-/* USER CODE BEGIN PTD */
-
-/* USER CODE END PTD */
-
-/* Private define ------------------------------------------------------------*/
-/* USER CODE BEGIN PD */
-
-/* USER CODE END PD */
-
-/* Private macro -------------------------------------------------------------*/
-/* USER CODE BEGIN PM */
-
-/* USER CODE END PM */
-
-/* Private variables ---------------------------------------------------------*/
+SemaphoreHandle_t xBinarySemaphore;
 UART_HandleTypeDef huart2;
 extern USBH_HandleTypeDef hUsbHostFS;
 
-/* USER CODE BEGIN PV */
+static const char *pcTextForTask1 = "<Task 1> is running\r\n";
+static const char *pcTextForTask2 = "<Task 2> is running\r\n";
 
-/* USER CODE END PV */
+// 진동 데이터 센싱 관련 상수 정의
+#define SAMPLES_TO_SAVE 1024
+#define CHANNELS 2
+#define BYTES_PER_SAMPLE 3
+#define FRAME_SIZE (CHANNELS * BYTES_PER_SAMPLE)
+#define SCALE_FACTOR (0.10197f / 32550.0f)
+#define DOWNSAMPLE_FACTOR 3
 
-/* Private function prototypes -----------------------------------------------*/
+// 함수 선언
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_USART2_UART_Init(void);
 void MX_USB_HOST_Process(void);
+int32_t convert24bitToInt32(uint8_t *p);
 
-/* USER CODE BEGIN PFP */
 
-/* USER CODE END PFP */
-
-/* Private user code ---------------------------------------------------------*/
-/* USER CODE BEGIN 0 */
+/**
+  * @brief  터미널에 문자열을 출력하는 함수
+  */
 void vPrintString(const char *str) {
 //	vTaskSuspendScheduler();
     HAL_UART_Transmit(&huart2, (uint8_t*)str, strlen(str), HAL_MAX_DELAY);
 //    xTaskResumeScheduler();
 }
 
-static const char *pcTextForTask1 = "<Task 1> is running\r\n";
-static const char *pcTextForTask2 = "<Task 2> is running\r\n";
-void vTaskFunction(void *pvParameters){
+/**
+  * @brief  태스크 1. 주기 250ms
+  */
+void vTask1Function(void *pvParameters){
 	char *pcTaskName;
 	const TickType_t xDelay250ms = pdMS_TO_TICKS(250);
 	pcTaskName = (char *)pvParameters;
@@ -85,6 +74,22 @@ void vTaskFunction(void *pvParameters){
 	}
 }
 
+/**
+  * @brief  태스크 2. 주기 250ms
+  */
+void vTask2Function(void *pvParameters){
+	char *pcTaskName;
+	const TickType_t xDelay250ms = pdMS_TO_TICKS(250);
+	pcTaskName = (char *)pvParameters;
+	for(;;){
+		vPrintString(pcTaskName);
+		vTaskDelay(xDelay250ms);
+	}
+}
+
+/**
+  * @brief  USB init 태스크. 주기 10ms
+  */
 void vUSBInitTask(void *pvParameters)
 {
   MX_USB_HOST_Init();
@@ -95,7 +100,6 @@ void vUSBInitTask(void *pvParameters)
     }
 }
 
-/* USER CODE BEGIN 4 */
 void vApplicationMallocFailedHook(void) {
     while(1);
 }
@@ -134,6 +138,9 @@ void vApplicationGetTimerTaskMemory( StaticTask_t **ppxTimerTaskTCBBuffer,
   *pulTimerTaskStackSize = configTIMER_TASK_STACK_DEPTH;
 }
 
+/**
+  * @brief  받은 진동 데이터 터미널에 출력하는 함수 (디버깅용)
+  */
 void DumpHexUART(uint8_t *buf, uint16_t len)
 {
     char str[80];
@@ -150,19 +157,34 @@ void DumpHexUART(uint8_t *buf, uint16_t len)
     }
 }
 
+/**
+  * @brief  24bit 수를 32bit 정수로 변환하는 함수
+  */
+int32_t convert24bitToInt32(uint8_t *p) {
+    int32_t val = p[0] | (p[1] << 8) | (p[2] << 16);
+    if (val & 0x800000) { // 부호 확장
+        val |= 0xFF000000;
+    }
+    return val;
+}
+
+/**
+  * @brief  USB 가속도계로부터 데이터를 읽고 출력하는 태스크. 주기 10ms
+  */
 void vUSBReadTask(void *pvParameters)
 {
+    AUDIO_HandleTypeDef *audio_handle;
+    uint8_t *buf;
+    char msg[64];
 
-    while (Appli_state != APPLICATION_READY)
+    static int32_t sample_buffer[SAMPLES_TO_SAVE];
+    int collected_samples = 0;
+
+    while (Appli_state != APPLICATION_READY) // APPLICATION_READY 상태가 될때까지 대기
     {
         vPrintString("Waiting for USB ready...\r\n");
         vTaskDelay(pdMS_TO_TICKS(500));
     }
-
-
-    AUDIO_HandleTypeDef *audio_handle;
-    uint8_t *buf;
-    char msg[64];
 
     for (;;) {
         audio_handle = (AUDIO_HandleTypeDef *)hUsbHostFS.pActiveClass->pData;
@@ -171,98 +193,39 @@ void vUSBReadTask(void *pvParameters)
             buf = audio_handle->microphone.buf;
 
             if (buf) {
-            	sprintf(msg, "--- Audio Format Info ---\r\n");
-            	AUDIO_ASFormatTypeDescTypeDef *fmt = audio_handle->class_desc.as_desc[1].FormatTypeDesc;
-
-
-
-            	if (fmt != NULL) {
-            	    sprintf(msg, "Channels: %d\r\n", fmt->bNrChannels);
-            	    HAL_UART_Transmit(&huart2, (uint8_t *)msg, strlen(msg), HAL_MAX_DELAY);
-
-            	    sprintf(msg, "Bit resolution: %d\r\n", fmt->bBitResolution);
-            	    HAL_UART_Transmit(&huart2, (uint8_t *)msg, strlen(msg), HAL_MAX_DELAY);
-
-            	    snprintf(msg, sizeof(msg), "bFormatType:        0x%02X\r\n", fmt->bFormatType);
-            	    HAL_UART_Transmit(&huart2, (uint8_t *)msg, strlen(msg), HAL_MAX_DELAY);
-
-            	    snprintf(msg, sizeof(msg), "bSubFrameSize:      %d bytes (i.e., %d bits)\r\n", fmt->bSubframeSize, fmt->bSubframeSize * 8);
-            	    HAL_UART_Transmit(&huart2, (uint8_t *)msg, strlen(msg), HAL_MAX_DELAY);
-
-            	    snprintf(msg, sizeof(msg), "bSamFreqType:       %d\r\n", fmt->bSamFreqType);
-            	    HAL_UART_Transmit(&huart2, (uint8_t *)msg, strlen(msg), HAL_MAX_DELAY);
-            	}
-            	   for (uint8_t i = 0; i < fmt->bSamFreqType; i++) {
-            	        uint32_t freq = (fmt->tSamFreq[i][2] << 16) | (fmt->tSamFreq[i][1] << 8) | fmt->tSamFreq[i][0];
-            	        snprintf(msg, sizeof(msg), "  Supported Sampling Freq %d: %lu Hz\r\n", i + 1, freq);
-            	        HAL_UART_Transmit(&huart2, (uint8_t *)msg, strlen(msg), HAL_MAX_DELAY);
-            	    }
-
-				snprintf(msg, sizeof(msg), "bLength:            %d bytes\r\n", fmt->bLength);
-				HAL_UART_Transmit(&huart2, (uint8_t *)msg, strlen(msg), HAL_MAX_DELAY);
-
-                // 프레임 길이만큼 데이터 수신
+                // 데이터 수신
                 USBH_StatusTypeDef status = USBH_IsocReceiveData(&hUsbHostFS,
                                                                   buf,
                                                                   audio_handle->microphone.frame_length,
                                                                   audio_handle->microphone.Pipe);
-
                 if (status == USBH_OK) {
                     // UART 출력 (16진수 덤프)
-//                    DumpHexUART(buf, audio_handle->microphone.frame_length);
-
-                    // 디버깅용 메시지 출력
-//                    sprintf(msg, "Received %d bytes\r\n", audio_handle->microphone.frame_length);
-//                    HAL_UART_Transmit(&huart2, (uint8_t *)msg, strlen(msg), HAL_MAX_DELAY);
-
+                    // DumpHexUART(buf, audio_handle->microphone.frame_length);
+                    int frames_in_buf = audio_handle->microphone.frame_length / FRAME_SIZE;
+                    for (int i = 0; i < frames_in_buf; i += DOWNSAMPLE_FACTOR) {
+                        if (collected_samples < SAMPLES_TO_SAVE) {
+                            int32_t sample_val = convert24bitToInt32(&buf[i * FRAME_SIZE]);
+                            sample_buffer[collected_samples++] = sample_val;
+                        }
+                    }
                 }
             }
         }
-
-        vTaskDelay(pdMS_TO_TICKS(10));  // USB Host는 SOF 간격으로 주기적 호출 필요
+        if (collected_samples >= SAMPLES_TO_SAVE) {
+            for (int i = 0; i < SAMPLES_TO_SAVE; i++) {
+                // 10진수 문자열로 UART 전송
+            	float scaled_val = sample_buffer[i] * SCALE_FACTOR;
+            	HAL_UART_Transmit(&huart2, (uint8_t*)&scaled_val, sizeof(float), HAL_MAX_DELAY);
+//            	int len = snprintf(msg, sizeof(msg), "%.10f\n", scaled_val);
+//                HAL_UART_Transmit(&huart2, (uint8_t*)msg, len, HAL_MAX_DELAY);
+            }
+            collected_samples = 0;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
 
 }
 
-void USBHostMonitorTask(void *pvParameters)
-{
-    HOST_StateTypeDef prev_state = HOST_IDLE;
-    char msg[128];
-
-    for (;;)
-    {
-        HOST_StateTypeDef current_state = hUsbHostFS.gState;
-
-        if (current_state != prev_state)
-        {
-            sprintf(msg, "Host State: %d\r\n", current_state);
-            vPrintString(msg);
-
-            if (current_state == HOST_ENUMERATION)
-            {
-                vPrintString("Host is enumerating device...\r\n");
-            }
-            else if (current_state == HOST_CLASS)
-            {
-                vPrintString("=== Interface Info ===\r\n");
-                for (int i = 0; i < hUsbHostFS.device.CfgDesc.bNumInterfaces; i++)
-                {
-                    uint8_t cls = hUsbHostFS.device.CfgDesc.Itf_Desc[i].bInterfaceClass;
-                    uint8_t subcls = hUsbHostFS.device.CfgDesc.Itf_Desc[i].bInterfaceSubClass;
-                    sprintf(msg, "Interface[%d] Class: 0x%02X, SubClass: 0x%02X\r\n", i, cls, subcls);
-                    vPrintString(msg);
-                }
-            }
-
-            prev_state = current_state;
-        }
-
-        vTaskDelay(pdMS_TO_TICKS(50));
-    }
-}
-
-/* USER CODE END 4 */
-/* USER CODE END 0 */
 
 /**
   * @brief  The application entry point.
@@ -271,49 +234,24 @@ void USBHostMonitorTask(void *pvParameters)
 int main(void)
 {
 
-  /* USER CODE BEGIN 1 */
-
-  /* USER CODE END 1 */
-
-  /* MCU Configuration--------------------------------------------------------*/
-
-  /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
   HAL_Init();
 
-  /* USER CODE BEGIN Init */
-
-  /* USER CODE END Init */
-
-  /* Configure the system clock */
   SystemClock_Config();
-
-  /* USER CODE BEGIN SysInit */
-
-  /* USER CODE END SysInit */
-
-  /* Initialize all configured peripherals */
   MX_GPIO_Init();
   MX_USART2_UART_Init();
+  xBinarySemaphore = xSemaphoreCreateBinary();
 
 
-//  xTaskCreate(vTaskFunction, "Task 1", 1000, (void*)pcTextForTask1, 1, NULL);
-//  xTaskCreate(vTaskFunction, "Task 2", 1000, (void*)pcTextForTask2, 2, NULL);
-  xTaskCreate(vUSBInitTask, "USB Task", 512, NULL, 1, NULL);
-  xTaskCreate(vUSBReadTask, "USBRead", 1024, NULL, 2, NULL);
-  xTaskCreate(USBHostMonitorTask, "USB Host Monitor", 1024, NULL, 3, NULL);
+  xTaskCreate(vTask1Function, "Task 1", 1000, (void*)pcTextForTask1, 1, NULL);
+  xTaskCreate(vTask2Function, "Task 2", 1000, (void*)pcTextForTask2, 2, NULL);
+//  xTaskCreate(vUSBInitTask, "USB Task", 512, NULL, 1, NULL);
+//  xTaskCreate(vUSBReadTask, "USBRead", 1024, NULL, 2, NULL);
   vTaskStartScheduler();
-  /* USER CODE BEGIN 2 */
-  /* USER CODE END 2 */
 
-  /* Infinite loop */
-  /* USER CODE BEGIN WHILE */
   while (1)
   {
   }
-  /* USER CODE END WHILE */
 
-  /* USER CODE BEGIN 3 */
-  /* USER CODE END 3 */
 }
 
 /**

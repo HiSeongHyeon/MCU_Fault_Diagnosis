@@ -61,6 +61,7 @@ void vPrintString(const char *str) {
 //    xTaskResumeScheduler();
 }
 
+
 /**
   * @brief  태스크 1. 주기 250ms
   */
@@ -68,11 +69,13 @@ void vTask1Function(void *pvParameters){
 	char *pcTaskName;
 	const TickType_t xDelay250ms = pdMS_TO_TICKS(250);
 	pcTaskName = (char *)pvParameters;
+
 	for(;;){
 		vPrintString(pcTaskName);
 		vTaskDelay(xDelay250ms);
 	}
 }
+
 
 /**
   * @brief  태스크 2. 주기 250ms
@@ -228,6 +231,17 @@ void vUSBReadTask(void *pvParameters)
 
 
 /**
+  * @brief  인터럽트 처리를 연기(defer)하여 수행하는 태스크
+  */
+static void vHandlerTask( void *pvParameters ){
+	for (;;){
+		xSemaphoreTake( xBinarySemaphore, portMAX_DELAY );
+		vPrintString( "Handler task - Processing event.\r\n" );
+	}
+}
+
+
+/**
   * @brief  The application entry point.
   * @retval int
   */
@@ -235,18 +249,22 @@ int main(void)
 {
 
   HAL_Init();
-
   SystemClock_Config();
+
   MX_GPIO_Init();
   MX_USART2_UART_Init();
+
   xBinarySemaphore = xSemaphoreCreateBinary();
 
-
-  xTaskCreate(vTask1Function, "Task 1", 1000, (void*)pcTextForTask1, 1, NULL);
-  xTaskCreate(vTask2Function, "Task 2", 1000, (void*)pcTextForTask2, 2, NULL);
-//  xTaskCreate(vUSBInitTask, "USB Task", 512, NULL, 1, NULL);
-//  xTaskCreate(vUSBReadTask, "USBRead", 1024, NULL, 2, NULL);
-  vTaskStartScheduler();
+  if( xBinarySemaphore != NULL )
+  {
+	  xTaskCreate(vTask1Function, "Task 1", 1000, (void*)pcTextForTask1, 1, NULL);
+	  xTaskCreate(vTask2Function, "Task 2", 1000, (void*)pcTextForTask2, 2, NULL);
+	  xTaskCreate(vHandlerTask, "Handler", 1000, NULL, 3, NULL);
+//	  xTaskCreate(vUSBInitTask, "USB Task", 512, NULL, 1, NULL);
+//	  xTaskCreate(vUSBReadTask, "USBRead", 1024, NULL, 2, NULL);
+	  vTaskStartScheduler();
+  }
 
   while (1)
   {
@@ -369,7 +387,8 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_Init(LD2_GPIO_Port, &GPIO_InitStruct);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
-
+  HAL_NVIC_SetPriority(EXTI15_10_IRQn, 5, 0);
+  HAL_NVIC_EnableIRQ(EXTI15_10_IRQn);
   /* USER CODE END MX_GPIO_Init_2 */
 }
 

@@ -156,7 +156,6 @@ void DumpHexUART(uint8_t *buf, uint16_t len)
             offset += sprintf(&str[offset], "%02X ", buf[i + j]);
         }
         sprintf(&str[offset], "\r\n");
-        HAL_UART_Transmit(&huart2, (uint8_t *)str, strlen(str), HAL_MAX_DELAY);
     }
 }
 
@@ -202,31 +201,29 @@ void vUSBReadTask(void *pvParameters)
                                                                   audio_handle->microphone.frame_length,
                                                                   audio_handle->microphone.Pipe);
                 if (status == USBH_OK) {
-                    // UART 출력 (16진수 덤프)
-                    // DumpHexUART(buf, audio_handle->microphone.frame_length);
                     int frames_in_buf = audio_handle->microphone.frame_length / FRAME_SIZE;
                     for (int i = 0; i < frames_in_buf; i += DOWNSAMPLE_FACTOR) {
                         if (collected_samples < SAMPLES_TO_SAVE) {
                             int32_t sample_val = convert24bitToInt32(&buf[i * FRAME_SIZE]);
                             sample_buffer[collected_samples++] = sample_val;
                         }
+                        if (collected_samples >= SAMPLES_TO_SAVE) {
+                            for (int i = 0; i < SAMPLES_TO_SAVE; i++) {
+                            	float sample_val = (float)sample_buffer[i];
+                                uint8_t packet[6]; // 헤더 2 + int32 4
+                                packet[0] = 0xAA;
+                                packet[1] = 0x55;
+                                memcpy(&packet[2], &sample_val, sizeof(float));
+                                HAL_UART_Transmit(&huart2, packet, sizeof(packet), HAL_MAX_DELAY);
+                            }
+                            collected_samples = 0;
+                        }
                     }
                 }
             }
         }
-        if (collected_samples >= SAMPLES_TO_SAVE) {
-            for (int i = 0; i < SAMPLES_TO_SAVE; i++) {
-                // 10진수 문자열로 UART 전송
-            	float scaled_val = sample_buffer[i] * SCALE_FACTOR;
-            	HAL_UART_Transmit(&huart2, (uint8_t*)&scaled_val, sizeof(float), HAL_MAX_DELAY);
-//            	int len = snprintf(msg, sizeof(msg), "%.10f\n", scaled_val);
-//                HAL_UART_Transmit(&huart2, (uint8_t*)msg, len, HAL_MAX_DELAY);
-            }
-            collected_samples = 0;
-        }
-        vTaskDelay(pdMS_TO_TICKS(10));
+        vTaskDelay(pdMS_TO_TICKS(5));
     }
-
 }
 
 
@@ -258,11 +255,11 @@ int main(void)
 
   if( xBinarySemaphore != NULL )
   {
-	  xTaskCreate(vTask1Function, "Task 1", 1000, (void*)pcTextForTask1, 1, NULL);
-	  xTaskCreate(vTask2Function, "Task 2", 1000, (void*)pcTextForTask2, 2, NULL);
-	  xTaskCreate(vHandlerTask, "Handler", 1000, NULL, 3, NULL);
-//	  xTaskCreate(vUSBInitTask, "USB Task", 512, NULL, 1, NULL);
-//	  xTaskCreate(vUSBReadTask, "USBRead", 1024, NULL, 2, NULL);
+//	  xTaskCreate(vTask1Function, "Task 1", 1000, (void*)pcTextForTask1, 1, NULL);
+//	  xTaskCreate(vTask2Function, "Task 2", 1000, (void*)pcTextForTask2, 2, NULL);
+//	  xTaskCreate(vHandlerTask, "Handler", 1000, NULL, 3, NULL);
+	  xTaskCreate(vUSBInitTask, "USB Task", 512, NULL, 1, NULL);
+	  xTaskCreate(vUSBReadTask, "USBRead", 1024, NULL, 2, NULL);
 	  vTaskStartScheduler();
   }
 
@@ -335,7 +332,7 @@ static void MX_USART2_UART_Init(void)
 
   /* USER CODE END USART2_Init 1 */
   huart2.Instance = USART2;
-  huart2.Init.BaudRate = 115200;
+  huart2.Init.BaudRate = 921600;
   huart2.Init.WordLength = UART_WORDLENGTH_8B;
   huart2.Init.StopBits = UART_STOPBITS_1;
   huart2.Init.Parity = UART_PARITY_NONE;

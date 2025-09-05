@@ -21,7 +21,6 @@
 
 /* USER CODE BEGIN Includes_RTOSTasks */
 #include "dwt.h"
-#include "decim16.h"
 #include "ringf32.h"
 #include "bench.h"
 #include "usb_host.h"
@@ -47,13 +46,27 @@ TaskHandle_t g_inferTaskHandle = NULL;
 TaskHandle_t g_ctrlTaskHandle  = NULL;
 /* USER CODE END PV */
 
+/*
+ * 출력 로그!
+ */
+
+// 16kHz 수집 진행 로그: 1이면 누적 샘플 수를 간헐적으로 출력, 0이면 완전 무음
+#ifndef MIC_PROGRESS_LOG
+#define MIC_PROGRESS_LOG 1
+#endif
+
+// 몇 개 16k 샘플마다 한 줄 출력할지(16,000이면 약 1초마다)
+#ifndef MIC_PROGRESS_EVERY_SAMPLES
+#define MIC_PROGRESS_EVERY_SAMPLES 16000
+#endif
+
+
 // 진동 데이터 센싱 관련 상수 정의
 #define SAMPLES_TO_SAVE 1024
 #define CHANNELS 2
 #define BYTES_PER_SAMPLE 3
 #define FRAME_SIZE (CHANNELS * BYTES_PER_SAMPLE)
 #define SCALE_FACTOR (0.10197f / 32550.0f)
-#define DOWNSAMPLE_FACTOR 3
 
 // 함수 선언
 void SystemClock_Config(void);
@@ -168,14 +181,11 @@ void vUSBReadTask(void *pvParameters)
     AUDIO_HandleTypeDef *audio_handle;
     uint8_t *buf;
 
-    // 48kHz → 16kHz(3:1) 다운샘플러
-    Decim16_Init();
-
-    // 링버퍼(스케줄러 시작 전 Bench_InitBuffersAndRB() 호출 필수)
+    // 링버퍼 준비(스케줄러 시작 전 Bench_InitBuffersAndRB() 호출됨)
     ringf32_t *ring16k = bench_get_ring16k();
     configASSERT(ring16k && ring16k->buf);
 
-    // READY까지 상태 메시지
+    // READY 대기
     ApplicationTypeDef last = 0xFF;
     while (Appli_state != APPLICATION_READY) {
         if (Appli_state != last) {
@@ -190,41 +200,28 @@ void vUSBReadTask(void *pvParameters)
     }
     HAL_UART_Transmit(&huart2, (uint8_t*)"[WAIT] READY!\r\n", 15, 50);
 
-    // ★ 측정 시작하므로 USB 주기 디버그([DBG]) 끔
+    // USB 주기 디버그 끔
     g_usb_dbg_enable = 0;
 
-    // DWT 사이클 카운터
-    static int dwt_inited = 0;
-    if (!dwt_inited) { DWT_Init(); dwt_inited = 1; }
-    const uint32_t fcpu = SystemCoreClock;
-
-    // 프레임 정보 1회 출력(레지스터 확인용)
+    // 프레임/포맷 1회 요약 출력
     audio_handle = (AUDIO_HandleTypeDef *)hUsbHostFS.pActiveClass->pData;
     if (audio_handle) {
-        char s[96];
+        // 동적으로 채널/해상도 읽기
+        AUDIO_ASFormatTypeDescTypeDef *fmt =
+            audio_handle->class_desc.as_desc[audio_handle->microphone.asociated_as].FormatTypeDesc;
+        uint8_t ch   = fmt ? fmt->bNrChannels    : CHANNELS;   // 기본 매크로와 다르면 동적으로 덮음
+        uint8_t bits = fmt ? fmt->bBitResolution : 24;
+        uint32_t sr_est =
+            (uint32_t)((audio_handle->microphone.frame_length * 8000U) / (bits * ch)); // 대략의 스트림 주파수
+
+        char s[120];
         int n = snprintf(s, sizeof(s),
-            "[AUDIO] frame_len=%u pipe=%u supported=%d\r\n",
+            "[AUDIO] stream≈%lu Hz, ch=%u, bits=%u, frame_len=%u, pipe=%u\r\n",
+            (unsigned long)sr_est, ch, bits,
             (unsigned)audio_handle->microphone.frame_length,
-            (unsigned)audio_handle->microphone.Pipe,
-            (int)audio_handle->microphone.supported);
+            (unsigned)audio_handle->microphone.Pipe);
         HAL_UART_Transmit(&huart2, (uint8_t*)s, n, 50);
     }
-
-    // ── 1) 다운샘플 1개 주기 (N=100) ───────────────────────────
-    const int ONE_N = 100;
-    int one_cnt = 0;
-    uint32_t t_prev = 0, t1_min = 0xFFFFFFFF, t1_max = 0;
-    uint64_t t1_sum = 0;
-    int one_done = 0;
-
-    // ── 2) 2048개 블록 수집 시간 ───────────────────────────────
-    const int BLK_TARGET = 2048;
-    const int BLK_N = 100;        // 100블록 통계
-    int blk_cnt = 0;
-    uint32_t t_blk0 = 0;
-
-    int   blk_stat_cnt = 0;
-    float blk_min_ms = 1e9f, blk_max_ms = 0.0f, blk_sum_ms = 0.0f;
 
     for (;;) {
         audio_handle = (AUDIO_HandleTypeDef *)hUsbHostFS.pActiveClass->pData;
@@ -236,86 +233,26 @@ void vUSBReadTask(void *pvParameters)
                                          audio_handle->microphone.frame_length,
                                          audio_handle->microphone.Pipe) == USBH_OK) {
 
-                    int frames = audio_handle->microphone.frame_length / FRAME_SIZE;
+                    // 동적 프레임 크기 계산 (24bit라면 3바이트/샘플)
+                    AUDIO_ASFormatTypeDescTypeDef *fmt =
+                        audio_handle->class_desc.as_desc[audio_handle->microphone.asociated_as].FormatTypeDesc;
+                    uint8_t ch   = fmt ? fmt->bNrChannels    : CHANNELS;
+                    uint8_t bits = fmt ? fmt->bBitResolution : 24;
+                    uint8_t bytes_per_sample = (uint8_t)((bits + 7U) / 8U);   // 24bit -> 3
+                    int frame_size_bytes = ch * bytes_per_sample;
+
+                    int frames = audio_handle->microphone.frame_length / frame_size_bytes;
 
                     for (int i = 0; i < frames; i++) {
-                        // 24-bit L 채널 → float(g)
-                        int32_t s24 = convert24bitToInt32(&buf[i * FRAME_SIZE]);
+                        // 여기서는 L 채널만 사용 (필요 시 R도 파싱)
+                        uint8_t *p = &buf[i * frame_size_bytes];
+
+                        // 24-bit → int32 → float
+                        int32_t s24 = convert24bitToInt32(p);
                         float   xin = s24 * SCALE_FACTOR;
 
-                        // 48k → 16k decimation (3:1)
-                        float y16;
-                        if (Decim16_Pushf(xin, &y16)) {
-                            // 16k 샘플 하나가 "막 생성된 순간"
-                            uint32_t now = DWT_Cyccnt();
-
-                            // (1) 1개 주기 N=100
-                            if (!one_done) {
-                                if (one_cnt == 0) {
-                                    t_prev = now; one_cnt = 1;
-                                } else if (one_cnt <= ONE_N) {
-                                    uint32_t dt = now - t_prev;
-                                    t_prev = now;
-                                    if (dt < t1_min) t1_min = dt;
-                                    if (dt > t1_max) t1_max = dt;
-                                    t1_sum += dt;
-                                    one_cnt++;
-                                    if (one_cnt == ONE_N + 1) {
-                                        float avg_us = (float)(t1_sum / ONE_N) * 1e6f / (float)fcpu;
-                                        float min_us = (float)t1_min * 1e6f / (float)fcpu;
-                                        float max_us = (float)t1_max * 1e6f / (float)fcpu;
-                                        char s[120];
-                                        int n = snprintf(s, sizeof(s),
-                                            "[MEAS] One-sample latency (N=%d): avg %.2f us, min %.2f, max %.2f\r\n",
-                                            ONE_N, avg_us, min_us, max_us);
-                                        HAL_UART_Transmit(&huart2, (uint8_t*)s, n, 50);
-                                        one_done = 1;
-                                    }
-                                }
-                            }
-
-                            // (2) 2048개 블록 수집 시간
-                            if (blk_cnt == 0) t_blk0 = now;   // 블록 시작
-                            blk_cnt++;
-                            if (blk_cnt == BLK_TARGET) {
-                                uint32_t dt = now - t_blk0;               // '첫~마지막' 사이(간격 2047개)
-                                const float Ts_ms = 1000.0f / 16000.0f;   // 1/16k = 0.0625 ms
-                                float span_ms  = (float)dt * 1e3f / (float)fcpu;
-                                float block_ms = span_ms + Ts_ms;         // '간격 2048개' 기준 보정
-
-                                // 개별 블록 시간
-                                char s2[96];
-                                int n2 = snprintf(s2, sizeof(s2),
-                                                  "[MEAS] 2048-block collect: %.3f ms\r\n", block_ms);
-                                HAL_UART_Transmit(&huart2, (uint8_t*)s2, n2, 50);
-
-                                // 100블록 통계
-                                if (block_ms < blk_min_ms) blk_min_ms = block_ms;
-                                if (block_ms > blk_max_ms) blk_max_ms = block_ms;
-                                blk_sum_ms += block_ms;
-                                blk_stat_cnt++;
-
-                                if (blk_stat_cnt == BLK_N) {
-                                    float avg_ms = blk_sum_ms / (float)BLK_N;
-                                    char s3[128];
-                                    int n3 = snprintf(s3, sizeof(s3),
-                                        "[MEAS] 2048-block (N=%d): avg %.3f ms, min %.3f, max %.3f\r\n",
-                                        BLK_N, avg_ms, blk_min_ms, blk_max_ms);
-                                    HAL_UART_Transmit(&huart2, (uint8_t*)s3, n3, 50);
-
-                                    // 필요하면 여기서 [DBG] 다시 켜기
-                                    // g_usb_dbg_enable = 1;
-
-                                    blk_stat_cnt = 0;
-                                    blk_min_ms = 1e9f; blk_max_ms = 0.0f; blk_sum_ms = 0.0f;
-                                }
-
-                                blk_cnt = 0;     // 다음 블록
-                            }
-
-                            // 16k 샘플을 링버퍼에 적재
-                            (void)ringf32_push_many(ring16k, &y16, 1);
-                        }
+                        // 이미 16 kHz로 들어온다고 가정 ⇒ 디시메이션 없이 바로 push
+                        (void)ringf32_push_many(ring16k, &xin, 1);
                     }
                 }
             }
@@ -323,6 +260,7 @@ void vUSBReadTask(void *pvParameters)
         vTaskDelay(pdMS_TO_TICKS(1));  // USB host 1ms 프레임 맞춤
     }
 }
+
 
 
 /**
@@ -354,23 +292,11 @@ int main(void)
   if (xBinarySemaphore != NULL)
   {
 
-	  /*
-	   * 참고
-
-		xTaskCreateStatic()을 쓰려면 StaticTask_t와 StackType_t 버퍼를 직접 선언해서 넘겨야 합니다. 간단히 쓰려면 지금처럼 xTaskCreate()로 동적 생성하세요.
-
-		configTOTAL_HEAP_SIZE가 충분해야 동적 생성이 성공합니다(부족하면 malloc failed hook 진입).
-	   *
-	   */
-
 	  Bench_InitBuffersAndRB();  // <<< 여기 추가 (스케줄러 시작 전)
 
 	  // 태스크 생성
 	  xTaskCreate(vUSBInitTask,     "USB_Init",  512,  NULL, 4, NULL);
 	  xTaskCreate(vUSBReadTask,     "USBRead",  1024,  NULL, 3, NULL); // 4
-
-//	  // 2048 블록 수집·지연 측정 태스크
-//	  xTaskCreate(Start2048CollectTask, "2048Collect", 1024, NULL, 3, NULL);
 
 	  // 더미 추론/제어 태스크
 	  xTaskCreate(StartInferTask,   "Infer",  512, NULL, 2, &g_inferTaskHandle);

@@ -8,7 +8,6 @@
 "./Core/Src/FreeRTOS/tasks.o"
 "./Core/Src/FreeRTOS/timers.o"
 "./Core/Src/bench.o"
-"./Core/Src/decim16.o"
 "./Core/Src/dwt.o"
 "./Core/Src/main.o"
 "./Core/Src/ringf32.o"

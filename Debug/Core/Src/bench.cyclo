@@ -1,7 +1,4 @@
-C:/Users/ChoiSeongHyeon/Desktop/SR_CODE/RTOS-Machine-Fault-Diagnosis-feature-usb/RTOS-Machine-Fault-Diagnosis-feature-multi_task/Core/Inc/dwt.h:4:24:DWT_Cyccnt	1
-../Core/Src/bench.c:29:12:bench_get_ring16k	1
-../Core/Src/bench.c:32:13:uart_logf	2
-../Core/Src/bench.c:42:6:Bench_InitBuffersAndRB	5
-../Core/Src/bench.c:59:6:Start2048CollectTask	8
-../Core/Src/bench.c:115:6:StartInferTask	2
-../Core/Src/bench.c:127:6:StartControlTask	2
+../Core/Src/bench.c:26:12:bench_get_ring16k	1
+../Core/Src/bench.c:29:13:uart_logf	2
+../Core/Src/bench.c:39:6:Bench_InitBuffersAndRB	3
+../Core/Src/bench.c:53:8:bench_pop_from_ring	3

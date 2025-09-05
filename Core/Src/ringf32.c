@@ -1,3 +1,4 @@
+// ringf32.c
 #include "ringf32.h"
 #include <string.h>
 
@@ -45,4 +46,28 @@ void ringf32_pop_block(ringf32_t *rb, float *dst, size_t n)
         dst[i] = rb->buf[r];
         rb->r = (r+1) % rb->cap;
     }
+}
+
+// ★ 추가: 비블로킹 pop (있는 만큼만, 최대 max개)
+size_t ringf32_pop_many_try(ringf32_t *rb, float *dst, size_t max)
+{
+    if (!dst || max == 0) return 0;
+
+    // 1) 세마포어를 0대기(즉시반환)로 가능한 만큼 확보해서 아이템을 “예약”
+    size_t n = 0;
+    for (; n < max; ++n) {
+        if (xSemaphoreTake(rb->sem_items, 0) != pdTRUE) break;
+    }
+    if (n == 0) return 0;
+
+    // 2) 예약한 개수만큼 한 번에 복사 & r 갱신 (뮤텍스 보호)
+    xSemaphoreTake(rb->mtx, portMAX_DELAY);
+    size_t r = rb->r;
+    size_t first = _min(n, rb->cap - r);
+    memcpy(dst, &rb->buf[r], first * sizeof(float));
+    if (n > first) memcpy(dst + first, &rb->buf[0], (n - first) * sizeof(float));
+    rb->r = (r + n) % rb->cap;
+    xSemaphoreGive(rb->mtx);
+
+    return n;
 }

@@ -1,22 +1,12 @@
-#pragma once
-#include "FreeRTOS.h"
-#include "task.h"
-#include "ringf32.h"      // ← 반드시 포함 (타입 일치)
 
-#ifdef __cplusplus
-extern "C" {
-#endif
+// bench.h
+#pragma once
+#include <stddef.h>
+#include "ringf32.h"
 
 void Bench_InitBuffersAndRB(void);
-void Start2048CollectTask(void *arg);
-void StartInferTask(void *arg);
-void StartControlTask(void *arg);
+ringf32_t* bench_get_ring16k(void);
 
-ringf32_t* bench_get_ring16k(void);   // ← struct 붙이지 말고 이걸로
+/* 링버퍼에서 최대 max개를 꺼내어 dst에 저장, 실제 꺼낸 개수 반환 */
+size_t bench_pop_from_ring(float *dst, size_t max);
 
-extern TaskHandle_t g_inferTaskHandle;
-extern TaskHandle_t g_ctrlTaskHandle;
-
-#ifdef __cplusplus
-}
-#endif

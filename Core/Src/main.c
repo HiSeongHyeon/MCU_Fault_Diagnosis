@@ -30,6 +30,8 @@
 #include "task.h"
 #include "queue.h"
 #include "semphr.h"
+
+#include "usbh_core.h"   // USBH_SpeedTypeDef, USBH_SPEED_* 정의
 /* USER CODE END Includes_RTOSTasks */
 
 /* USER CODE BEGIN PV */
@@ -68,6 +70,28 @@ TaskHandle_t g_ctrlTaskHandle  = NULL;
 #define FRAME_SIZE (CHANNELS * BYTES_PER_SAMPLE)
 #define SCALE_FACTOR (0.10197f / 32550.0f)
 
+/* === Inference window & queue === */
+#define INFER_WINDOW     2048
+#define INFER_Q_LEN      4
+
+typedef struct {
+    float *p;       // 포인터만 전달해서 복사비용 제거
+    uint32_t len;   // 항상 2048이지만 안전하게
+    uint32_t seq;   // 선택: 시퀀스 번호
+} infer_msg_t;
+
+QueueHandle_t g_inferQ = NULL;
+
+/* 2-way ping-pong 버퍼 */
+static float *g_winA = NULL;
+static float *g_winB = NULL;
+
+/* 태스크 프로토타입 */
+void StartSensingTask(void *pvParameters);
+void StartInferenceTask(void *pvParameters);
+
+
+
 // 함수 선언
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
@@ -78,7 +102,6 @@ int32_t convert24bitToInt32(uint8_t *p);
 
 // --- 추가: 더미 태스크 프로토타입 ---
 void StartInferTask(void *pvParameters);
-void StartControlTask(void *pvParameters);
 
 /**
   * @brief  터미널에 문자열을 출력하는 함수
@@ -206,18 +229,31 @@ void vUSBReadTask(void *pvParameters)
     // 프레임/포맷 1회 요약 출력
     audio_handle = (AUDIO_HandleTypeDef *)hUsbHostFS.pActiveClass->pData;
     if (audio_handle) {
-        // 동적으로 채널/해상도 읽기
+        // 동적으로 채널/해상도/컨테이너(서브프레임) 크기 읽기
         AUDIO_ASFormatTypeDescTypeDef *fmt =
             audio_handle->class_desc.as_desc[audio_handle->microphone.asociated_as].FormatTypeDesc;
-        uint8_t ch   = fmt ? fmt->bNrChannels    : CHANNELS;   // 기본 매크로와 다르면 동적으로 덮음
-        uint8_t bits = fmt ? fmt->bBitResolution : 24;
-        uint32_t sr_est =
-            (uint32_t)((audio_handle->microphone.frame_length * 8000U) / (bits * ch)); // 대략의 스트림 주파수
 
-        char s[120];
+        uint8_t ch     = fmt ? fmt->bNrChannels    : CHANNELS;
+        uint8_t bits   = fmt ? fmt->bBitResolution : 24;
+        uint8_t cbytes = (fmt && fmt->bSubframeSize) ? fmt->bSubframeSize
+                                                     : (uint8_t)((bits + 7U) / 8U);
+
+        // 스택이 기록해 둔 속도를 직접 읽는 쪽이 안전함
+        USBH_SpeedTypeDef spd = hUsbHostFS.device.speed;
+        uint32_t frames_per_sec = (spd == USBH_SPEED_HIGH) ? 8000U : 1000U; // FS/LS=1000
+
+        // (선택) 로그에 쓰고 싶다면 유지
+        const char *spdstr = (spd == USBH_SPEED_HIGH) ? "HS" :
+                             (spd == USBH_SPEED_FULL) ? "FS" : "LS";
+
+
+        uint32_t sr_est = (audio_handle->microphone.frame_length * frames_per_sec) / (cbytes * ch);
+
+
+        char s[140];
         int n = snprintf(s, sizeof(s),
-            "[AUDIO] stream≈%lu Hz, ch=%u, bits=%u, frame_len=%u, pipe=%u\r\n",
-            (unsigned long)sr_est, ch, bits,
+            "[AUDIO] stream≈%lu Hz, ch=%u, bits=%u, subframe=%uB, frame_len=%u, pipe=%u\r\n",
+            (unsigned long)sr_est, ch, bits, cbytes,
             (unsigned)audio_handle->microphone.frame_length,
             (unsigned)audio_handle->microphone.Pipe);
         HAL_UART_Transmit(&huart2, (uint8_t*)s, n, 50);
@@ -233,31 +269,107 @@ void vUSBReadTask(void *pvParameters)
                                          audio_handle->microphone.frame_length,
                                          audio_handle->microphone.Pipe) == USBH_OK) {
 
-                    // 동적 프레임 크기 계산 (24bit라면 3바이트/샘플)
-                    AUDIO_ASFormatTypeDescTypeDef *fmt =
-                        audio_handle->class_desc.as_desc[audio_handle->microphone.asociated_as].FormatTypeDesc;
-                    uint8_t ch   = fmt ? fmt->bNrChannels    : CHANNELS;
-                    uint8_t bits = fmt ? fmt->bBitResolution : 24;
-                    uint8_t bytes_per_sample = (uint8_t)((bits + 7U) / 8U);   // 24bit -> 3
-                    int frame_size_bytes = ch * bytes_per_sample;
+                	// 동적 프레임 크기/파싱 분기 (컨테이너 우선)
+                	AUDIO_ASFormatTypeDescTypeDef *fmt =
+                	    audio_handle->class_desc.as_desc[audio_handle->microphone.asociated_as].FormatTypeDesc;
 
-                    int frames = audio_handle->microphone.frame_length / frame_size_bytes;
+                	uint8_t ch     = fmt ? fmt->bNrChannels    : CHANNELS;
+                	uint8_t bits   = fmt ? fmt->bBitResolution : 24;
+                	uint8_t cbytes = (fmt && fmt->bSubframeSize) ? fmt->bSubframeSize
+                	                                             : (uint8_t)((bits + 7U) / 8U);  // fallback
 
-                    for (int i = 0; i < frames; i++) {
-                        // 여기서는 L 채널만 사용 (필요 시 R도 파싱)
-                        uint8_t *p = &buf[i * frame_size_bytes];
 
-                        // 24-bit → int32 → float
-                        int32_t s24 = convert24bitToInt32(p);
-                        float   xin = s24 * SCALE_FACTOR;
+                	int frame_size_bytes = ch * cbytes;
+                	int frames = audio_handle->microphone.frame_length / frame_size_bytes;
 
-                        // 이미 16 kHz로 들어온다고 가정 ⇒ 디시메이션 없이 바로 push
-                        (void)ringf32_push_many(ring16k, &xin, 1);
+                	for (int i = 0; i < frames; i++) {
+                	    uint8_t *p = &buf[i * frame_size_bytes];   // L 채널 시작
+
+                	    float xin;
+                	    if (cbytes == 3) {
+                	        int32_t s24 = convert24bitToInt32(p);  // L: 24-bit(LE, 3B)
+                	        xin = (float)s24 * SCALE_FACTOR;       // 24-bit 기준 스케일
+                	    } else if (cbytes == 2) {
+                	        int16_t s16 = (int16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8)); // L: 16-bit LE
+                	        #ifndef SCALE_FACTOR_16
+                	        #define SCALE_FACTOR_16 (0.10197f / 32768.0f)
+                	        #endif
+                	        xin = (float)s16 * SCALE_FACTOR_16;
+                	    } else if (cbytes == 4) {
+                	        int32_t s32 = (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                	                                ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24)); // L: 32-bit
+                	        #ifndef SCALE_FACTOR_32
+                	        #define SCALE_FACTOR_32 (0.10197f / 2147483648.0f)
+                	        #endif
+                	        xin = (float)s32 * SCALE_FACTOR_32;
+                	    } else {
+                	        // 미지원/이상치: 스킵(원하면 1회 경고 로그 추가)
+                	        continue;
+                	    }
+
+                	    (void)ringf32_push_many(ring16k, &xin, 1);
+                	}
+
                     }
                 }
             }
         }
         vTaskDelay(pdMS_TO_TICKS(1));  // USB host 1ms 프레임 맞춤
+}
+
+// 기존 static void StartSensingTask(...) 본문 전부 교체
+void StartSensingTask(void *pv)
+{
+    (void)pv;
+    ringf32_t *ring16k = bench_get_ring16k();
+    configASSERT(ring16k);
+
+    // 핑퐁 창
+    float *cur  = g_winA;
+    float *next = g_winB;
+    size_t filled = 0;
+    uint32_t seq = 0;
+
+    for (;;) {
+        size_t need = INFER_WINDOW - filled;
+
+        // ring에서 확보 가능한 만큼 가져오기
+        size_t got = bench_pop_from_ring(&cur[filled], need);  // bench.c 제공 함수
+        if (got == 0) { vTaskDelay(pdMS_TO_TICKS(1)); continue; }
+
+        filled += got;
+
+        if (filled == INFER_WINDOW) {
+            // infer_msg_t로 보내기 (큐 타입과 반드시 일치)
+            infer_msg_t msg = { .p = cur, .len = INFER_WINDOW, .seq = seq++ };
+            xQueueSend(g_inferQ, &msg, portMAX_DELAY);
+
+            // 핑퐁
+            float *tmp = cur; cur = next; next = tmp;
+            filled = 0;
+        }
+    }
+}
+
+
+
+// 기존 StartInferenceTask(...) 본문 전부 교체
+void StartInferenceTask(void *pvParameters)
+{
+    (void)pvParameters;
+
+    for (;;) {
+        infer_msg_t msg;
+        xQueueReceive(g_inferQ, &msg, portMAX_DELAY);
+
+        // === 실제 추론/전처리 자리 ===
+        volatile float acc = 0.f;
+        for (uint32_t i = 0; i < msg.len; ++i) acc += msg.p[i] * 0.0001f;
+        (void)acc;
+        // ============================
+
+        // (선택) 진행 로그
+        // if ((msg.seq % 8) == 0) vPrintString("[Infer] processed ~1s of audio\r\n");
     }
 }
 
@@ -292,17 +404,27 @@ int main(void)
   if (xBinarySemaphore != NULL)
   {
 
-	  Bench_InitBuffersAndRB();  // <<< 여기 추가 (스케줄러 시작 전)
+	  Bench_InitBuffersAndRB();
 
-	  // 태스크 생성
+	  // 2048 샘플용 핑퐁 버퍼 동적할당
+	  g_winA = (float*)pvPortMalloc(INFER_WINDOW * sizeof(float));
+	  g_winB = (float*)pvPortMalloc(INFER_WINDOW * sizeof(float));
+	  configASSERT(g_winA && g_winB);
+
+	  /* 2048 창 포인터를 전달할 큐 생성 (요소= infer_msg_t) */
+	  g_inferQ = xQueueCreate(INFER_Q_LEN, sizeof(infer_msg_t));
+	  configASSERT(g_inferQ);
+
+	  /* USB 호스트 & 리더는 동일 */
 	  xTaskCreate(vUSBInitTask,     "USB_Init",  512,  NULL, 4, NULL);
-	  xTaskCreate(vUSBReadTask,     "USBRead",  1024,  NULL, 3, NULL); // 4
+	  xTaskCreate(vUSBReadTask,     "USBRead",  1024,  NULL, 3, NULL);
 
-	  // 더미 추론/제어 태스크
-	  xTaskCreate(StartInferTask,   "Infer",  512, NULL, 2, &g_inferTaskHandle);
-	  xTaskCreate(StartControlTask, "Ctrl",   512, NULL, 1, &g_ctrlTaskHandle);
+	  /* 새 센싱 & 인퍼런스 태스크 */
+	  xTaskCreate(StartSensingTask,  "Sense",     768, NULL, 3, NULL);
+	  xTaskCreate(StartInferenceTask,"Infer",    1024, NULL, 2, &g_inferTaskHandle);
 
 	  vTaskStartScheduler();
+
 
   }
 

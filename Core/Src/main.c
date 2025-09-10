@@ -35,19 +35,18 @@ SemaphoreHandle_t xBinarySemaphore;
 UART_HandleTypeDef huart2;
 extern USBH_HandleTypeDef hUsbHostFS;
 
-static const char *pcTextForTask1 = "<Task 1> is running\r\n";
-static const char *pcTextForTask2 = "<Task 2> is running\r\n";
-
-
 USBH_HandleTypeDef hUsbHostFS;
 
 // 진동 데이터 센싱 관련 상수 정의
 #define SAMPLES_TO_SAVE 1024
 #define CHANNELS 2
-#define BYTES_PER_SAMPLE 2 // 1-> 3으로 변경!
+#define BYTES_PER_SAMPLE 3 // 1-> 3으로 변경!
 #define FRAME_SIZE (CHANNELS * BYTES_PER_SAMPLE)
 #define SCALE_FACTOR (0.10197f / 32550.0f*1.02574f) // 16kHz : 1.02574, 48kHz : 1.00000
 #define DOWNSAMPLE_FACTOR 1
+
+static float sample_buffer[SAMPLES_TO_SAVE];
+int collected_samples = 0;
 
 // 함수 선언
 void SystemClock_Config(void);
@@ -251,65 +250,67 @@ int32_t convert24bitToInt32(uint8_t *p) {
 /**
   * @brief  USB 가속도계로부터 데이터를 읽고 출력하는 태스크. 주기 10ms
   */
+/**
+  * @brief  USB 가속도계로부터 데이터를 읽고, g 단위로 변환하여 PC로 전송하는 태스크.
+  */
 void vUSBReadTask(void *pvParameters)
 {
     AUDIO_HandleTypeDef *audio_handle;
-    uint8_t *buf;
-    char msg[64];
+    uint8_t *usb_rx_buf;
 
-    static int32_t sample_buffer[SAMPLES_TO_SAVE];
-    int collected_samples = 0;
-
-    while (Appli_state != APPLICATION_READY) // APPLICATION_READY 상태가 될때까지 대기
+    // USB 장치가 준비될 때까지 대기
+    while (Appli_state != APPLICATION_READY)
     {
         vPrintString("Waiting for USB ready...\r\n");
         vTaskDelay(pdMS_TO_TICKS(500));
     }
+    vPrintString("USB Ready! Starting data acquisition...\r\n");
 
-    for (;;) {
+    for (;;)
+    {
         audio_handle = (AUDIO_HandleTypeDef *)hUsbHostFS.pActiveClass->pData;
 
-        if (audio_handle && audio_handle->microphone.supported) {
-            buf = audio_handle->microphone.buf;
+        if (audio_handle && audio_handle->microphone.supported)
+        {
+            usb_rx_buf = audio_handle->microphone.buf;
 
-            if (buf) {
-                // 데이터 수신
-                USBH_StatusTypeDef status = USBH_IsocReceiveData(&hUsbHostFS,
-                                                                  buf,
-                                                                  audio_handle->microphone.frame_length,
-                                                                  audio_handle->microphone.Pipe);
-                if (status == USBH_OK) {
-                    // UART 출력 (16진수 덤프)
-//                    DumpHexUART(buf, audio_handle->microphone.frame_length);
+            if (usb_rx_buf)
+            {
+                // USB로부터 isochronous 데이터 수신
+                if (USBH_IsocReceiveData(&hUsbHostFS,
+                                         usb_rx_buf,
+                                         audio_handle->microphone.frame_length,
+                                         audio_handle->microphone.Pipe) == USBH_OK)
+                {
+                    // 수신된 데이터 프레임 수 계산
+                    int frames_in_buf = audio_handle->microphone.frame_length / FRAME_SIZE;
 
-                	// &buf[i * FRAME_SIZE]는 프레임의 시작 = L(A) 채널 위치, 현재는 R(B) 채널은 사용하지 않음.
-                	// R 채널을 읽으려면 &buf[i * FRAME_SIZE + BYTES_PER_SAMPLE]를 추가로 읽어야 합니다.
-                	int frames_in_buf = audio_handle->microphone.frame_length / FRAME_SIZE;
-                	for (int i = 0; i < frames_in_buf; i += DOWNSAMPLE_FACTOR) {
-                	    if (collected_samples < SAMPLES_TO_SAVE) {
-                	        /* ★ L 채널(채널 A)만 저장. 16-bit로 읽도록 수정 */
-                	        // int32_t sL = convert24bitToInt32(&buf[i * FRAME_SIZE]); // 기존 24-bit 코드
-                	        int16_t sL = read_i16_le(&buf[i * FRAME_SIZE]);          // 수정된 16-bit 코드
-                	        sample_buffer[collected_samples++] = (int32_t)sL;       // 버퍼가 int32_t 타입이므로 캐스팅
-                	    }
-                	}
-
+                    for (int i = 0; i < frames_in_buf; i++)
+                    {
+                        if (collected_samples < SAMPLES_TO_SAVE)
+                        {
+                            // L 채널(A 채널)의 raw 데이터(int16_t)를 읽음
+                            // int16_t raw_val = read_i16_le(&usb_rx_buf[i * FRAME_SIZE]);
+                            int32_t raw_val = convert24bitToInt32(&usb_rx_buf[i * FRAME_SIZE]);
+                            // SCALE_FACTOR를 곱해 g 단위의 float 값으로 변환하여 버퍼에 저장
+                            sample_buffer[collected_samples++] = (float)raw_val * SCALE_FACTOR;
+                        }
+                    }
                 }
             }
         }
-        if (collected_samples >= SAMPLES_TO_SAVE) {
-//            for (int i = 0; i < SAMPLES_TO_SAVE; i++) {
-//                // 10진수 문자열로 UART 전송
-//            	float scaled_val = sample_buffer[i] * SCALE_FACTOR;
-//            	HAL_UART_Transmit(&huart2, (uint8_t*)&scaled_val, sizeof(float), HAL_MAX_DELAY);
-//            	int len = snprintf(msg, sizeof(msg), "%.6f\r\n", scaled_val);
-//                HAL_UART_Transmit(&huart2, (uint8_t*)msg, len, HAL_MAX_DELAY);
-//            }
-            collected_samples = 0;
-        }
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
 
+        // sample_buffer가 가득 차면 PC로 전송
+        if (collected_samples >= SAMPLES_TO_SAVE)
+        {
+            // g 단위로 변환된 float 데이터 배열을 UART로 전송
+            HAL_UART_Transmit(&huart2, (uint8_t*)sample_buffer, SAMPLES_TO_SAVE * sizeof(float), HAL_MAX_DELAY);
+            collected_samples = 0; // 버퍼 인덱스 초기화
+        }
+
+        // 태스크 지연시간을 매우 짧게 하여 데이터 수신 누락 최소화
+        vTaskDelay(pdMS_TO_TICKS(1));
+    }
 }
 
 
@@ -418,7 +419,7 @@ static void MX_USART2_UART_Init(void)
 
   /* USER CODE END USART2_Init 1 */
   huart2.Instance = USART2;
-  huart2.Init.BaudRate = 115200;
+  huart2.Init.BaudRate = 921600;
   huart2.Init.WordLength = UART_WORDLENGTH_8B;
   huart2.Init.StopBits = UART_STOPBITS_1;
   huart2.Init.Parity = UART_PARITY_NONE;

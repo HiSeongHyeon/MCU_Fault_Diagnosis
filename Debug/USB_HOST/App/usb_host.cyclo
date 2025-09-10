@@ -3,4 +3,4 @@
 ../USB_HOST/App/usb_host.c:149:13:AUDIO_LogCurrentMic	2
 ../USB_HOST/App/usb_host.c:185:6:MX_USB_HOST_Init	4
 ../USB_HOST/App/usb_host.c:212:6:MX_USB_HOST_Process	13
-../USB_HOST/App/usb_host.c:250:13:USBH_UserProcess	11
+../USB_HOST/App/usb_host.c:252:13:USBH_UserProcess	11

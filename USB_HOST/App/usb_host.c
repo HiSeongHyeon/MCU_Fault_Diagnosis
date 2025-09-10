@@ -247,6 +247,8 @@ void MX_USB_HOST_Process(void)
  *
  */
 
+/* usb_host.c 파일 */
+
 static void USBH_UserProcess(USBH_HandleTypeDef *phost, uint8_t id)
 {
     char msg[300];
@@ -266,32 +268,31 @@ static void USBH_UserProcess(USBH_HandleTypeDef *phost, uint8_t id)
             break;
 
         // 클래스가 완전히 초기화되고 스트리밍용 엔드포인트가 열린 후.
-        // 이제 클래스 핸들(pActiveClass->pData)에서 마이크 정보(인터페이스/Alt/EpSize/현재 주파수/프레임 길이 등)를 신뢰하고 읽을 수 있는 단계.
         case HOST_USER_CLASS_ACTIVE:
-              // 아직 READY 주지 말고, 내부 재설정/파이프 재오픈 시간을 조금 준다
+              // 내부 재설정/파이프 재오픈 시간을 조금 줍니다.
               HAL_Delay(100);
 
               AUDIO_HandleTypeDef *ha =
                   (AUDIO_HandleTypeDef*)hUsbHostFS.pActiveClass->pData;
 
               if (ha && ha->microphone.supported) {
-                // 장치가 GET_CUR을 안 줘서 fs=0일 수 있으니, 우리가 설정한 16k를 핸들에 반영
                 ha->microphone.frequency = 16000U;
 
-                // [수정됨] 기대 프레임 길이를 16-bit (2-byte) 기준으로 계산: 2ch * 2B * (16000/1000) = 64B/ms
-                const uint16_t expect = (uint16_t)(2U * 2U * (16000U / 1000U));
+                /* ▼▼▼ [수정 1] 24비트(3바이트) 기준 기대 프레임 길이 계산 (2*3*16 = 96) ▼▼▼ */
+                const uint16_t expect = (uint16_t)(2U * 3U * (16000U / 1000U));
 
-                // [수정됨] Alt=2 & frame_len=64 가 될 때까지 최대 300ms 정도만 기다림 (타이밍 보강)
+                // Alt=2 (24비트 모드) & frame_len=96 이 될 때까지 최대 300ms 대기합니다.
                 uint32_t t0 = HAL_GetTick();
+                /* ▼▼▼ [수정 2] AltSettings가 2가 될 때까지 기다리도록 변경 ▼▼▼ */
                 while ( (ha->microphone.AltSettings != 2 || ha->microphone.frame_length != expect)
                         && (HAL_GetTick() - t0 < 300U) ) {
                     HAL_Delay(10);
                 }
 
                 char m[128];
-                // [수정됨] 로그 메시지의 bps(bytes per sample)를 실제 데이터인 2로 변경
+                /* ▼▼▼ [수정 3] 로그 메시지도 실제 스펙(bps=3)에 맞게 변경 ▼▼▼ */
                 int n = snprintf(m, sizeof(m),
-                    "Mic IF=%u Alt=%u bps=2 ch=2 fs=%luHz frame_len=%u (expect %u)\r\n",
+                    "Mic IF=%u Alt=%u bps=3 ch=2 fs=%luHz frame_len=%u (expect %u)\r\n",
                     ha->microphone.interface, ha->microphone.AltSettings,
                     (unsigned long)ha->microphone.frequency,
                     ha->microphone.frame_length, expect);
@@ -303,7 +304,6 @@ static void USBH_UserProcess(USBH_HandleTypeDef *phost, uint8_t id)
               sprintf(msg, "USB: CLASS_ACTIVE\r\n");
               break;
 
-
         // 호스트가 디바이스의 Configuration을 선택하는 열거 단계.
         case HOST_USER_SELECT_CONFIGURATION:
             sprintf(msg, "USB: Select Configuration - Interfaces:%d\r\n",
@@ -312,9 +312,10 @@ static void USBH_UserProcess(USBH_HandleTypeDef *phost, uint8_t id)
 
         // 디바이스의 인터페이스와 호환되는 클래스 드라이버가 매칭된 시점.
         case HOST_USER_CLASS_SELECTED:
-            // 16 kHz / 2ch / 16bit 요청을 먼저 건다
+            AUDIO_DumpAltSettings();
+            /* ▼▼▼ [수정 4] 장치의 24비트 모드(Alt=2)를 선택하도록 요청 ▼▼▼ */
             (void)USBH_SetInterface(&hUsbHostFS, /*IF*/1, /*Alt*/2);
-            (void)USBH_AUDIO_SetFrequency(&hUsbHostFS, 16000, 2, 16);
+            (void)USBH_AUDIO_SetFrequency(&hUsbHostFS, 16000, 2, 24); // 비트 수도 24로 명시
             break;
 
 

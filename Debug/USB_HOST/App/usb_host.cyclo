@@ -1,6 +1,6 @@
-../USB_HOST/App/usb_host.c:53:13:AUDIO_PrintActiveFmtAndConfirm16k	8
-../USB_HOST/App/usb_host.c:104:13:AUDIO_DumpAltSettings	7
-../USB_HOST/App/usb_host.c:149:13:AUDIO_LogCurrentMic	2
-../USB_HOST/App/usb_host.c:185:6:MX_USB_HOST_Init	4
-../USB_HOST/App/usb_host.c:212:6:MX_USB_HOST_Process	13
-../USB_HOST/App/usb_host.c:252:13:USBH_UserProcess	11
+../USB_HOST/App/usb_host.c:50:13:AUDIO_PrintActiveFmtAndConfirm16k	8
+../USB_HOST/App/usb_host.c:103:13:AUDIO_DumpAltSettings	9
+../USB_HOST/App/usb_host.c:165:13:AUDIO_LogCurrentMic	2
+../USB_HOST/App/usb_host.c:205:6:MX_USB_HOST_Init	4
+../USB_HOST/App/usb_host.c:243:6:MX_USB_HOST_Process	13
+../USB_HOST/App/usb_host.c:305:13:USBH_UserProcess	11

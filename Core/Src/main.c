@@ -61,56 +61,6 @@ static inline int16_t read_i16_le(const uint8_t *p) {
     return (int16_t)(p[0] | (p[1] << 8));
 }
 
-
-/*
- * AudioStreaming AltSetting 확인!
- */
-static void AUDIO_DumpAltSettings(void) {
-    AUDIO_HandleTypeDef *haudio = (AUDIO_HandleTypeDef*)hUsbHostFS.pActiveClass->pData;
-    if (!haudio) return;
-
-    char msg[128];
-
-    // stream_in[]: 각 AudioStreaming IN의 (interface, AltSettings, EpSize 등) 보유
-    // class_desc.as_desc[]: 각 스트림에 대한 Class-Specific AS/Format 디스크립터
-    for (int i = 0; i < AUDIO_MAX_AUDIO_STD_INTERFACE; i++) {
-        if (!haudio->stream_in[i].valid) continue;
-
-        uint8_t  ifnum = haudio->stream_in[i].interface;
-        uint8_t  alt   = haudio->stream_in[i].AltSettings;
-        uint16_t mps   = haudio->stream_in[i].EpSize;
-        uint16_t poll  = haudio->stream_in[i].Poll;
-
-        // 포맷 디스크립터
-        AUDIO_ASFormatTypeDescTypeDef *fmt = NULL;
-        if (haudio->class_desc.as_desc[i].FormatTypeDesc) {
-            fmt = haudio->class_desc.as_desc[i].FormatTypeDesc;
-        }
-
-        int n = snprintf(msg, sizeof(msg),
-                         "[AS%02d] IF=%u Alt=%u EpSize=%u Poll=%u %s\r\n",
-                         i, ifnum, alt, mps, poll, (fmt ? "" : "(no fmt)"));
-        HAL_UART_Transmit(&huart2, (uint8_t*)msg, n, HAL_MAX_DELAY);
-
-        if (fmt) {
-            n = snprintf(msg, sizeof(msg),
-                         "  FMT: ch=%u subframe=%uB bits=%u SamFreqType=%u\r\n",
-                         fmt->bNrChannels, fmt->bSubframeSize, fmt->bBitResolution, fmt->bSamFreqType);
-            HAL_UART_Transmit(&huart2, (uint8_t*)msg, n, HAL_MAX_DELAY);
-
-            // bSamFreqType>0 이면 이산 샘플레이트 목록(tSamFreq[])이 들어있음(3바이트 LE)
-            uint8_t nf = fmt->bSamFreqType;
-            for (int k = 0; k < nf && k < AUDIO_MAX_SAMFREQ_NBR; k++) {
-                uint32_t fs = (uint32_t)fmt->tSamFreq[k][0]
-                            | ((uint32_t)fmt->tSamFreq[k][1] << 8)
-                            | ((uint32_t)fmt->tSamFreq[k][2] << 16);
-                n = snprintf(msg, sizeof(msg), "    Fs[%d]=%lu Hz\r\n", k, (unsigned long)fs);
-                HAL_UART_Transmit(&huart2, (uint8_t*)msg, n, HAL_MAX_DELAY);
-            }
-        }
-    }
-}
-
 static void AUDIO_LogCurrentMic(void) {
     AUDIO_HandleTypeDef *haudio = (AUDIO_HandleTypeDef*)hUsbHostFS.pActiveClass->pData;
     if (!haudio) return;
@@ -166,19 +116,6 @@ void vTask2Function(void *pvParameters){
 	}
 }
 
-/**
-  * @brief  USB init 태스크. 주기 10ms
-  */
-void vUSBInitTask(void *pvParameters)
-{
-  MX_USB_HOST_Init();
-    for (;;)
-    {
-        MX_USB_HOST_Process();
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
-}
-
 void vApplicationMallocFailedHook(void) {
     while(1);
 }
@@ -218,21 +155,15 @@ void vApplicationGetTimerTaskMemory( StaticTask_t **ppxTimerTaskTCBBuffer,
 }
 
 /**
-  * @brief  받은 진동 데이터 터미널에 출력하는 함수 (디버깅용)
+  * @brief  USB init 태스크. 주기 10ms
   */
-void DumpHexUART(uint8_t *buf, uint16_t len)
+void vUSBInitTask(void *pvParameters)
 {
-    char str[80];
-    for (uint16_t i = 0; i < len; i += 16)
+  MX_USB_HOST_Init();
+    for (;;)
     {
-        int chunk_len = (len - i > 16) ? 16 : (len - i);
-        int offset = sprintf(str, "%04X: ", i);
-        for (int j = 0; j < chunk_len; j++)
-        {
-            offset += sprintf(&str[offset], "%02X ", buf[i + j]);
-        }
-        sprintf(&str[offset], "\r\n");
-        HAL_UART_Transmit(&huart2, (uint8_t *)str, strlen(str), HAL_MAX_DELAY);
+        MX_USB_HOST_Process();
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
 
@@ -248,51 +179,64 @@ int32_t convert24bitToInt32(uint8_t *p) {
 }
 
 /**
-  * @brief  USB 가속도계로부터 데이터를 읽고 출력하는 태스크. 주기 10ms
-  */
-/**
-  * @brief  USB 가속도계로부터 데이터를 읽고, g 단위로 변환하여 PC로 전송하는 태스크.
+  * @brief  USB 가속도계로부터 데이터를 주기적으로 읽고, 처리하여 PC로 전송하는 FreeRTOS 태스크입니다.
+  * @param  pvParameters: FreeRTOS 태스크 생성 시 전달되는 인자 (현재는 사용 안 함).
+  * @retval None
   */
 void vUSBReadTask(void *pvParameters)
 {
+    /* 오디오 장치 정보에 접근하기 위한 핸들 포인터 */
     AUDIO_HandleTypeDef *audio_handle;
+    /* USB 라이브러리가 데이터를 저장할 수신(RX) 버퍼를 가리킬 포인터 */
     uint8_t *usb_rx_buf;
 
-    // USB 장치가 준비될 때까지 대기
+    /* --- 1. USB 장치가 완전히 준비될 때까지 대기하는 동기화 구간 --- */
+    // Appli_state는 usb_host.c에서 장치 준비가 완료되면 APPLICATION_READY로 변경됩니다.
     while (Appli_state != APPLICATION_READY)
     {
+        // "준비 중..." 메시지를 500ms 간격으로 출력합니다.
         vPrintString("Waiting for USB ready...\r\n");
+        // 500ms 동안 이 태스크를 중지하여 다른 태스크(특히 vUSBInitTask)가 실행될 시간을 줍니다.
         vTaskDelay(pdMS_TO_TICKS(500));
     }
+    // 대기 루프가 끝나면, 장치 준비가 완료되었음을 알립니다.
     vPrintString("USB Ready! Starting data acquisition...\r\n");
 
+    /* --- 2. 데이터 수집/처리/전송을 위한 무한 루프 --- */
     for (;;)
     {
+        // 현재 활성화된 USB 클래스(오디오)의 데이터 핸들을 가져옵니다.
         audio_handle = (AUDIO_HandleTypeDef *)hUsbHostFS.pActiveClass->pData;
 
+        // 핸들이 유효하고 마이크 기능이 지원되는지 안전 확인을 합니다.
         if (audio_handle && audio_handle->microphone.supported)
         {
+            // USB 라이브러리가 사용하는 실제 데이터 수신 메모리 버퍼의 주소를 가져옵니다.
             usb_rx_buf = audio_handle->microphone.buf;
 
             if (usb_rx_buf)
             {
-                // USB로부터 isochronous 데이터 수신
-                if (USBH_IsocReceiveData(&hUsbHostFS,
-                                         usb_rx_buf,
-                                         audio_handle->microphone.frame_length,
-                                         audio_handle->microphone.Pipe) == USBH_OK)
+                // USB로부터 실시간 스트리밍(Isochronous) 데이터 수신을 시도합니다.
+                if (USBH_IsocReceiveData(&hUsbHostFS,                // USB 호스트 핸들
+                                         usb_rx_buf,                 // 데이터를 저장할 버퍼
+                                         audio_handle->microphone.frame_length, // 수신할 데이터의 길이 (1ms 분량)
+                                         audio_handle->microphone.Pipe) == USBH_OK) // 데이터가 들어올 통로(파이프)
                 {
-                    // 수신된 데이터 프레임 수 계산
+                    // 수신된 데이터 패킷 안에 몇 개의 오디오 프레임(L/R 채널 샘플 쌍)이 있는지 계산합니다.
                     int frames_in_buf = audio_handle->microphone.frame_length / FRAME_SIZE;
 
+                    // 수신된 모든 프레임을 하나씩 처리하기 위해 반복합니다.
                     for (int i = 0; i < frames_in_buf; i++)
                     {
+                        // PC로 전송할 버퍼(sample_buffer)가 가득 차지 않았는지 확인합니다.
                         if (collected_samples < SAMPLES_TO_SAVE)
                         {
-                            // L 채널(A 채널)의 raw 데이터(int16_t)를 읽음
-                            // int16_t raw_val = read_i16_le(&usb_rx_buf[i * FRAME_SIZE]);
+                            // 수신된 3바이트짜리 원본(raw) 데이터를 32비트 정수로 변환합니다.
+                        	// int16_t raw_val = read_i16_le(&usb_rx_buf[i * FRAME_SIZE]);
                             int32_t raw_val = convert24bitToInt32(&usb_rx_buf[i * FRAME_SIZE]);
-                            // SCALE_FACTOR를 곱해 g 단위의 float 값으로 변환하여 버퍼에 저장
+
+                            // 변환된 정수 값에 스케일 팩터를 곱해 실제 물리량(float)으로 변환한 후,
+                            // 전송용 버퍼에 저장하고 샘플 카운터를 1 증가시킵니다.
                             sample_buffer[collected_samples++] = (float)raw_val * SCALE_FACTOR;
                         }
                     }
@@ -300,18 +244,22 @@ void vUSBReadTask(void *pvParameters)
             }
         }
 
-        // sample_buffer가 가득 차면 PC로 전송
+        /* --- 3. 버퍼가 가득 차면 PC로 일괄 전송 --- */
+        // 전송용 버퍼가 SAMPLES_TO_SAVE(1024개)만큼 가득 찼는지 확인합니다.
         if (collected_samples >= SAMPLES_TO_SAVE)
         {
-            // g 단위로 변환된 float 데이터 배열을 UART로 전송
+            // 가득 찬 버퍼의 데이터(1024개의 float 값)를 UART를 통해 PC로 일괄 전송합니다.
             HAL_UART_Transmit(&huart2, (uint8_t*)sample_buffer, SAMPLES_TO_SAVE * sizeof(float), HAL_MAX_DELAY);
-            collected_samples = 0; // 버퍼 인덱스 초기화
+
+            // 버퍼 카운터를 0으로 리셋하여 다음 데이터를 채울 준비를 합니다.
+            collected_samples = 0;
         }
 
-        // 태스크 지연시간을 매우 짧게 하여 데이터 수신 누락 최소화
+        // 데이터 수신 누락을 최소화하면서도 다른 태스크가 실행될 수 있도록 1ms 동안 잠시 대기(CPU 양보)합니다.
         vTaskDelay(pdMS_TO_TICKS(1));
     }
 }
+
 
 
 /**
@@ -332,13 +280,13 @@ static void vHandlerTask( void *pvParameters ){
 int main(void)
 {
 
-  HAL_Init();
-  SystemClock_Config();
+  HAL_Init(); // STM32의 HAL(Hardware Abstraction Layer) 라이브러리를 초기화합니다. 플래시 메모리, 시스템 타이머(SysTick) 등 가장 기본적인 하드웨어 설정을 수행
+  SystemClock_Config(); // 마이크로컨트롤러의 심장 박동인 시스템 클럭(Clock)을 설정
 
-  MX_GPIO_Init();
-  MX_USART2_UART_Init();
+  MX_GPIO_Init(); // LED나 버튼 같이 범용 입/출력 핀(GPIO)의 기능을 설정
+  MX_USART2_UART_Init(); // PC와 시리얼 통신(UART)을 하기 위해 통신 포트를 초기화
 
-  xBinarySemaphore = xSemaphoreCreateBinary();
+  xBinarySemaphore = xSemaphoreCreateBinary(); // 인터럽트와 태스크 간의 동기화를 위해 사용할 바이너리 세마포어를 생성
 
   if( xBinarySemaphore != NULL )
   {
@@ -347,6 +295,9 @@ int main(void)
 //	  xTaskCreate(vHandlerTask, "Handler", 1000, NULL, 3, NULL);
 	  xTaskCreate(vUSBInitTask, "USB Task", 512, NULL, 1, NULL);
 	  xTaskCreate(vUSBReadTask, "USBRead", 1024, NULL, 2, NULL);
+
+	  // 이 함수를 호출하면 FreeRTOS 커널이 시스템의 제어권을 가져가고, 등록된 태스크들을 우선순위에 따라 스케줄링하기 시작
+	  // 이 함수는 정상적인 경우 절대 반환되지 않으므로, 그 아래에 있는 while(1) 루프는 실행될 일이 없습니다.
 	  vTaskStartScheduler();
   }
 

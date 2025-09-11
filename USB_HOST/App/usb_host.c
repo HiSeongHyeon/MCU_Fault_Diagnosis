@@ -326,9 +326,10 @@ static void USBH_UserProcess(USBH_HandleTypeDef *phost, uint8_t id)
 
 			// 순수하게 디버깅 목적입니다. 개발자는 이 로그를 보고 "아, 이 장치는 16비트(Alt=1)와 24비트(Alt=2) 모드를 지원하는구나 파악
 			AUDIO_DumpAltSettings();
-			/* ▼▼▼ [수정 4] 장치의 24비트 모드(Alt=2)를 선택하도록 요청 ▼▼▼ */
-			(void)USBH_SetInterface(&hUsbHostFS, /*IF*/1, /*Alt*/2);
-			(void)USBH_AUDIO_SetFrequency(&hUsbHostFS, 16000, 2, 24); // 비트 수도 24로 명시
+//			/* ▼▼▼ [수정 4] 장치의 24비트 모드(Alt=2)를 선택하도록 요청 ▼▼▼ */
+//			(void)USBH_SetInterface(&hUsbHostFS, /*IF*/1, /*Alt*/2);
+//			// (void)USBH_AUDIO_SetFrequency(&hUsbHostFS, 16000, 2, 24); // 비트 수도 24로 명시
+//			(void)USBH_AUDIO_MicSetFrequency(&hUsbHostFS, 16000, 2, 24);
 			break;
 
 
@@ -339,6 +340,7 @@ static void USBH_UserProcess(USBH_HandleTypeDef *phost, uint8_t id)
 		 * 역할: 데이터 수집 시작 전 최종 상태를 확인하고, main.c의 데이터 처리 태스크를 깨웁니다.
 		 */
 		case HOST_USER_CLASS_ACTIVE:
+//			(void)USBH_AUDIO_ForceMicAltAndRate(&hUsbHostFS, 1, 2, 16000, 2, 24);
 			// 장치가 인터페이스 변경(SetInterface) 명령을 처리하고 안정화될 시간을 벌어주기 위한 지연입니다.
 			HAL_Delay(100);
 
@@ -357,7 +359,7 @@ static void USBH_UserProcess(USBH_HandleTypeDef *phost, uint8_t id)
 				// 계산: 2(채널) * 3(바이트/샘플) * 16(kHz/1000) = 96 바이트
 				const uint16_t expect = (uint16_t)(2U * 3U * (16000U / 1000U));
 
-				// 아래 while 루프가 무한정 실행되는 것을 방지하기 위해, 타임아웃용 시작 시간을 기록합니다.
+				// 아래 while 루프가 무한정 실행되는 것을 방지하기 위해, 타임아웃용 ｃ시작 시간을 기록합니다.
 				uint32_t t0 = HAL_GetTick();
 
 				// 장치가 우리가 요청한 상태(Alt=2, frame_len=96)로 완전히 전환될 때까지 최대 300ms 동안 기다립니다.

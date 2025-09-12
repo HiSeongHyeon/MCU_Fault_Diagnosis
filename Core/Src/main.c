@@ -38,9 +38,9 @@ extern USBH_HandleTypeDef hUsbHostFS;
 USBH_HandleTypeDef hUsbHostFS;
 
 // 진동 데이터 센싱 관련 상수 정의
-#define SAMPLES_TO_SAVE 1024
+#define SAMPLES_TO_SAVE 2048
 #define CHANNELS 2
-#define BYTES_PER_SAMPLE 3 // 1-> 3으로 변경!
+#define BYTES_PER_SAMPLE 3
 #define FRAME_SIZE (CHANNELS * BYTES_PER_SAMPLE)
 #define SCALE_FACTOR (0.10197f / 32550.0f*1.02574f) // 16kHz : 1.02574, 48kHz : 1.00000
 #define DOWNSAMPLE_FACTOR 1
@@ -233,6 +233,7 @@ void vUSBReadTask(void *pvParameters)
                         {
                             // 수신된 3바이트짜리 원본(raw) 데이터를 32비트 정수로 변환합니다.
                         	// int16_t raw_val = read_i16_le(&usb_rx_buf[i * FRAME_SIZE]);
+                        	// int32_t raw_val_B = convert24bitToInt32(&usb_rx_buf[i * FRAME_SIZE + BYTES_PER_SAMPLE]); B만 읽을 거라면
                             int32_t raw_val = convert24bitToInt32(&usb_rx_buf[i * FRAME_SIZE]);
 
                             // 변환된 정수 값에 스케일 팩터를 곱해 실제 물리량(float)으로 변환한 후,
@@ -245,10 +246,10 @@ void vUSBReadTask(void *pvParameters)
         }
 
         /* --- 3. 버퍼가 가득 차면 PC로 일괄 전송 --- */
-        // 전송용 버퍼가 SAMPLES_TO_SAVE(1024개)만큼 가득 찼는지 확인합니다.
+        // 전송용 버퍼가 SAMPLES_TO_SAVE만큼 가득 찼는지 확인합니다.
         if (collected_samples >= SAMPLES_TO_SAVE)
         {
-            // 가득 찬 버퍼의 데이터(1024개의 float 값)를 UART를 통해 PC로 일괄 전송합니다.
+            // 가득 찬 버퍼의 데이터(2048개의 float 값)를 UART를 통해 PC로 일괄 전송합니다.
             HAL_UART_Transmit(&huart2, (uint8_t*)sample_buffer, SAMPLES_TO_SAVE * sizeof(float), HAL_MAX_DELAY);
 
             // 버퍼 카운터를 0으로 리셋하여 다음 데이터를 채울 준비를 합니다.

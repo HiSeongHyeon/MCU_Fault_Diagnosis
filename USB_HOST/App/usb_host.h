@@ -31,7 +31,7 @@
 #include "stm32f4xx_hal.h"
 
 /* USER CODE BEGIN INCLUDE */
-
+/* 필요 시 추가 include */
 /* USER CODE END INCLUDE */
 
 /** @addtogroup USBH_OTG_DRIVER
@@ -72,6 +72,12 @@ void MX_USB_HOST_Init(void);
 
 void MX_USB_HOST_Process(void);
 
+/* USER CODE BEGIN EV */
+/* 다른 파일에서 접근할 전역 핸들이 필요하면 여기 선언(선택) */
+// extern USBH_HandleTypeDef hUsbHostFS;
+// extern ApplicationTypeDef Appli_state;
+/* USER CODE END EV */
+
 /**
   * @}
   */
@@ -89,4 +95,3 @@ void MX_USB_HOST_Process(void);
 #endif
 
 #endif /* __USB_HOST__H__ */
-

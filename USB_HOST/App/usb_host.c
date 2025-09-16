@@ -20,6 +20,10 @@
 
 /* Includes ------------------------------------------------------------------*/
 
+#include "usb_host.h"
+#include "usbh_core.h"
+#include "usbh_audio.h"
+
 /* USER CODE BEGIN Includes */
 /* 추가 사용자 include가 필요하면 여기에 넣기 */
 #include <stdio.h>
@@ -34,19 +38,24 @@
 /* USER CODE END PV */
 
 /* USER CODE BEGIN PFP */
-/* Private function prototypes -----------------------------------------------*/
-static void USBH_UserProcess(USBH_HandleTypeDef *phost, uint8_t id);
-/* 사용자 프로토타입 선언 위치 */
+
 /* USER CODE END PFP */
+
+/* USB Host core handle declaration */
+USBH_HandleTypeDef hUsbHostFS;
+ApplicationTypeDef Appli_state = APPLICATION_IDLE;
 
 /*
  * -- Insert your variables declaration here --
  */
 /* USER CODE BEGIN 0 */
 extern UART_HandleTypeDef huart2;
-USBH_HandleTypeDef hUsbHostFS;
-ApplicationTypeDef Appli_state = APPLICATION_IDLE;
 /* USER CODE END 0 */
+
+/*
+ * user callback declaration
+ */
+static void USBH_UserProcess(USBH_HandleTypeDef *phost, uint8_t id);
 
 /*
  * -- Insert your external function declaration here --
@@ -59,8 +68,6 @@ ApplicationTypeDef Appli_state = APPLICATION_IDLE;
   * Init USB host library, add supported class and start the library
   * @retval None
   */
-USBH_StatusTypeDef status;
-
 void MX_USB_HOST_Init(void)
 {
   /* USER CODE BEGIN USB_HOST_Init_PreTreatment */
@@ -80,7 +87,6 @@ void MX_USB_HOST_Init(void)
   {
     Error_Handler();
   }
-
   /* USER CODE BEGIN USB_HOST_Init_PostTreatment */
   /* 초기화 후 사용자 처리 */
   /* USER CODE END USB_HOST_Init_PostTreatment */
@@ -93,82 +99,34 @@ void MX_USB_HOST_Process(void)
 {
   /* USB Host Background task */
   USBH_Process(&hUsbHostFS);
-
-  /* USER CODE BEGIN Process_Debug */
-  static uint32_t last_debug = 0;
-  static uint8_t last_state = 0;
-
-  if (hUsbHostFS.gState != last_state || (HAL_GetTick() - last_debug > 2000))
-  {
-      const char *enum_str;
-
-      switch (hUsbHostFS.EnumState)
-      {
-          case 0: enum_str = "ENUM_IDLE"; break;
-          case 1: enum_str = "GET_FULL_DEV_DESC"; break;
-          case 2: enum_str = "SET_ADDR"; break;
-          case 3: enum_str = "GET_CFG_DESC"; break;
-          case 4: enum_str = "GET_FULL_CFG_DESC"; break;
-          case 5: enum_str = "GET_MFC_STR"; break;
-          case 6: enum_str = "GET_PROD_STR"; break;
-          case 7: enum_str = "GET_SERIAL_STR"; break;
-          case 8: enum_str = "SET_CONFIG"; break;
-          case 9: enum_str = "DEV_CONFIGURED"; break;
-          default: enum_str = "UNKNOWN_ENUM"; break;
-      }
-
-      last_state = hUsbHostFS.gState;
-      last_debug = HAL_GetTick();
-      /* 필요 시 enum_str을 UART로 출력하도록 확장 가능 */
-  }
-  /* USER CODE END Process_Debug */
 }
-
 /*
  * user callback definition
  */
-static void USBH_UserProcess(USBH_HandleTypeDef *phost, uint8_t id)
+static void USBH_UserProcess  (USBH_HandleTypeDef *phost, uint8_t id)
 {
-  /* USER CODE BEGIN USBH_UserProcess */
-  char msg[300];
+  /* USER CODE BEGIN CALL_BACK_1 */
+  switch(id)
+  {
+  case HOST_USER_SELECT_CONFIGURATION:
+  break;
 
-  switch(id) {
-      case HOST_USER_CONNECTION:
-          Appli_state = APPLICATION_START;
-          sprintf(msg, "USB: Connected - VID:0x%04X PID:0x%04X\r\n",
-                 phost->device.DevDesc.idVendor, phost->device.DevDesc.idProduct);
-          break;
+  case HOST_USER_DISCONNECTION:
+  Appli_state = APPLICATION_DISCONNECT;
+  break;
 
-      case HOST_USER_DISCONNECTION:
-          Appli_state = APPLICATION_DISCONNECT;
-          sprintf(msg, "USB: Disconnected (State:%d)\r\n",
-                 phost->gState);
-          break;
+  case HOST_USER_CLASS_ACTIVE:
+  Appli_state = APPLICATION_READY;
+  break;
 
-      case HOST_USER_CLASS_ACTIVE:
-          Appli_state = APPLICATION_READY;
-          sprintf(msg, "USB: CLASS_ACTIVE - Device Class:0x%02X SubClass:0x%02X Protocol:0x%02X\r\n",
-                 phost->device.CfgDesc.Itf_Desc[0].bInterfaceClass,
-                 phost->device.CfgDesc.Itf_Desc[0].bInterfaceSubClass,
-                 phost->device.CfgDesc.Itf_Desc[0].bInterfaceProtocol);
-          break;
+  case HOST_USER_CONNECTION:
+  Appli_state = APPLICATION_START;
+  break;
 
-      case HOST_USER_SELECT_CONFIGURATION:
-          sprintf(msg, "USB: Select Configuration - Interfaces:%d\r\n",
-                 phost->device.CfgDesc.bNumInterfaces);
-          break;
-
-      case HOST_USER_CLASS_SELECTED:
-          sprintf(msg, "USB: CLASS_SELECTED - Trying AltSetting 1 for Audio\r\n");
-          break;
-
-      default:
-          sprintf(msg, "USB: Event %d\r\n", id);
-          break;
+  default:
+  break;
   }
-
-  HAL_UART_Transmit(&huart2, (uint8_t*)msg, strlen(msg), HAL_MAX_DELAY);
-  /* USER CODE END USBH_UserProcess */
+  /* USER CODE END CALL_BACK_1 */
 }
 
 /**
@@ -178,3 +136,4 @@ static void USBH_UserProcess(USBH_HandleTypeDef *phost, uint8_t id)
 /**
   * @}
   */
+
